@@ -5,8 +5,8 @@ Three agents run on every customer message:
   2. Lead Qualification Agent - detects buying intent, contact details, budget, lead score
   3. CRM Action Agent        - deterministic code: adds qualified leads, opens support tickets
 
-With an Anthropic API key (Streamlit secret, environment variable or the sidebar) agents 1
-and 2 use Claude. Without a key, or if a call fails, a built-in rule engine takes over, so
+With an OpenRouter key (OPENROUTER_API_KEY) or an Anthropic key (ANTHROPIC_API_KEY), set as a
+Streamlit secret, environment variable or in the sidebar, agents 1 and 2 use Claude. Without a key, or if a call fails, a built-in rule engine takes over, so
 the app keeps working during evaluation.
 """
 
@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import pandas as pd
+import requests
 import streamlit as st
 
 try:  # the app must start even if the SDK is missing
@@ -26,7 +27,9 @@ try:  # the app must start even if the SDK is missing
 except ImportError:  # pragma: no cover
     anthropic = None
 
-MODEL = "claude-opus-5-5"
+MODEL = "claude-opus-5-5"                       # direct Anthropic API
+OPENROUTER_MODEL = "anthropic/claude-opus-5.5"  # same model through OpenRouter
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 HOT, WARM = 70, 40  # lead score thresholds
 
 # ---------------------------------------------------------------------------------------------
@@ -213,8 +216,7 @@ def support_llm(client, message: str, history: list[dict], kb: dict,
     )
     turns = [{"role": m["role"], "content": m["content"]} for m in history[-6:]]
     turns.append({"role": "user", "content": message})
-    response = call_claude(client, system, turns, max_tokens=600)
-    text = "".join(b.text for b in response.content if getattr(b, "type", "") == "text").strip()
+    text = call_claude(client, system, turns, max_tokens=600).strip()
     if not text:
         raise ValueError("empty support reply")
     return text
@@ -307,9 +309,10 @@ def qualify_llm(client, message: str, history: list[dict]) -> dict:
         "billing disputes or anything the support bot cannot resolve."
     )
     user = f"Recent conversation:\n{convo or '(none)'}\n\nLatest customer message:\n{message}"
-    response = call_claude(client, system, [{"role": "user", "content": user}], max_tokens=500,
-                           schema=LEAD_SCHEMA)
-    text = "".join(b.text for b in response.content if getattr(b, "type", "") == "text")
+    text = call_claude(client, system, [{"role": "user", "content": user}], max_tokens=500,
+                       schema=LEAD_SCHEMA).strip()
+    if text.startswith("```"):  # tolerate a fenced JSON reply
+        text = text.strip("`").removeprefix("json").strip()
     data = json.loads(text)
     data["intent_score"] = max(0, min(100, int(data.get("intent_score", 0))))
     return data
@@ -383,33 +386,77 @@ def crm_actions(lead: dict) -> list[str]:
 # ---------------------------------------------------------------------------------------------
 # Claude client
 # ---------------------------------------------------------------------------------------------
-def api_key() -> str:
+def secret(name: str) -> str:
+    try:
+        value = str(st.secrets.get(name, "")).strip()
+    except Exception:  # no secrets file is fine
+        value = ""
+    return value or os.environ.get(name, "").strip()
+
+
+def api_key() -> tuple[str, str]:
+    """Returns (provider, key). provider is "openrouter", "anthropic" or "" for none."""
     key = st.session_state.get("sidebar_key", "").strip()
     if key:
-        return key
-    try:
-        key = str(st.secrets.get("ANTHROPIC_API_KEY", "")).strip()
-    except Exception:  # no secrets file is fine
-        key = ""
-    return key or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        return ("openrouter" if key.startswith("sk-or-") else "anthropic"), key
+    if key := secret("OPENROUTER_API_KEY"):
+        return "openrouter", key
+    if key := secret("ANTHROPIC_API_KEY"):
+        return "anthropic", key
+    return "", ""
+
+
+class OpenRouterClient:
+    def __init__(self, key: str, model: str):
+        self.key, self.model = key, model
 
 
 @st.cache_resource(show_spinner=False)
-def make_client(key: str):
+def make_anthropic_client(key: str):
     return anthropic.Anthropic(api_key=key, timeout=30.0, max_retries=1)
 
 
 def get_client():
-    key = api_key()
-    if not key or anthropic is None:
+    provider, key = api_key()
+    if not key or (provider == "anthropic" and anthropic is None):
         return None
     try:
-        return make_client(key)
+        if provider == "openrouter":  # plain object, rebuilt each run (not cached)
+            return OpenRouterClient(key, secret("OPENROUTER_MODEL") or OPENROUTER_MODEL)
+        return make_anthropic_client(key)
     except Exception:
         return None
 
 
-def call_claude(client, system: str, messages: list[dict], max_tokens: int, schema: dict | None = None):
+def engine_name(client) -> str:
+    if client is None:
+        return "Rule engine"
+    if isinstance(client, OpenRouterClient):
+        return f"Claude via OpenRouter ({client.model})"
+    return f"Claude ({MODEL})"
+
+
+def call_openrouter(client: OpenRouterClient, system: str, messages: list[dict], max_tokens: int,
+                    schema: dict | None) -> str:
+    body: dict = {"model": client.model, "max_tokens": max_tokens,
+                  "messages": [{"role": "system", "content": system}] + messages}
+    if schema:
+        body["response_format"] = {"type": "json_schema",
+                                   "json_schema": {"name": "lead", "strict": True, "schema": schema}}
+    r = requests.post(OPENROUTER_URL, json=body, timeout=45, headers={
+        "Authorization": f"Bearer {client.key}", "X-Title": "AutoCRM Agentic Support"})
+    r.raise_for_status()
+    choice = r.json()["choices"][0]
+    if choice.get("finish_reason") in ("content_filter", "refusal"):
+        raise RuntimeError("model declined")
+    return choice["message"].get("content") or ""
+
+
+def call_claude(client, system: str, messages: list[dict], max_tokens: int,
+                schema: dict | None = None) -> str:
+    """One model call; returns the reply text. Any failure raises, and the caller falls back."""
+    if isinstance(client, OpenRouterClient):
+        return call_openrouter(client, system, messages, max_tokens, schema)
     output_config: dict = {"effort": "low"}
     if schema:
         output_config["format"] = {"type": "json_schema", "schema": schema}
@@ -424,7 +471,7 @@ def call_claude(client, system: str, messages: list[dict], max_tokens: int, sche
     )
     if response.stop_reason == "refusal":
         raise RuntimeError("model declined")
-    return response
+    return "".join(b.text for b in response.content if getattr(b, "type", "") == "text")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -438,7 +485,7 @@ def orchestrate(message: str, kb: dict) -> tuple[str, dict]:
     mode, errors, llm_lead, reply = "Rule engine", [], None, None
 
     if client is not None:
-        mode = f"Claude ({MODEL})"
+        mode = engine_name(client)
         with ThreadPoolExecutor(max_workers=2) as pool:  # agents 1 and 2 in parallel
             f_support = pool.submit(support_llm, client, message, history, kb, docs)
             f_lead = pool.submit(qualify_llm, client, message, history)
@@ -517,10 +564,11 @@ def main() -> None:
         st.header("⚙️ Settings")
         business_type = st.selectbox("Business type", list(KNOWLEDGE_BASES), key="business_type")
         kb = KNOWLEDGE_BASES[business_type]
-        st.text_input("Anthropic API key (optional)", type="password", key="sidebar_key",
+        st.text_input("OpenRouter or Anthropic API key (optional)", type="password", key="sidebar_key",
                       help="Leave empty to use the built-in rule engine. On Streamlit Cloud, set "
-                           "ANTHROPIC_API_KEY in the app's Secrets instead.")
-        st.caption("AI engine: " + (f"Claude ({MODEL})" if get_client() else "built-in rule engine"))
+                           "OPENROUTER_API_KEY (or ANTHROPIC_API_KEY) in the app's Secrets instead.")
+        client = get_client()
+        st.caption("AI engine: " + (engine_name(client) if client else "built-in rule engine"))
         if st.button("➕ New visitor conversation", width="stretch"):
             if st.session_state.messages:
                 st.session_state.past_conversations += 1
